@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "torch-npu-fast-import"
+version = "0.4.0"
+description = "Drop-in patcher that lazifies torch_npu's autoload chain so `import torch` is ~45% faster on Ascend NPU."
+readme = "README.md"
+requires-python = ">=3.8"
+license = {text = "BSD-3-Clause"}
+authors = [{name = "torch_npu fast-import contributors"}]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: GPU",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: BSD License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+
+[project.scripts]
+torch-npu-fast-import = "torch_npu_fast_import._cli:main"
+
+[project.entry-points."torch.backends"]
+torch_npu_fast_import = "torch_npu_fast_import._torch_plugin:autoload"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"torch_npu_fast_import" = ["USER_GUIDE.md"]
+"torch_npu_fast_import.payloads" = ["p_*"]

@@ -1,0 +1,5 @@
+[console_scripts]
+torch-npu-fast-import = torch_npu_fast_import._cli:main
+
+[torch.backends]
+torch_npu_fast_import = torch_npu_fast_import._torch_plugin:autoload

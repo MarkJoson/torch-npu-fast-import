@@ -1,0 +1,280 @@
+from typing import Optional
+import sys
+
+import torch
+from torch._prims.rng_prims import register_rng_prim
+
+
+_NPU_DEVICE_OP_OVERRIDES_CLASS = None
+
+
+def _get_npu_device_op_overrides_class():
+    global _NPU_DEVICE_OP_OVERRIDES_CLASS
+    if _NPU_DEVICE_OP_OVERRIDES_CLASS is not None:
+        return _NPU_DEVICE_OP_OVERRIDES_CLASS
+    from torch._inductor.codegen.common import DeviceOpOverrides
+
+    class NPUDeviceOpOverrides(DeviceOpOverrides):
+        def import_get_raw_stream_as(self, name):
+            return f"from torch_npu._C import _npu_getCurrentRawStream as {name}"
+
+        def set_device(self, device_idx):
+            return f"torch_npu.npu.set_device({device_idx})"
+
+        def synchronize(self):
+            return "torch_npu.npu.synchronize()"
+
+        def device_guard(self, device_idx):
+            return f"torch_npu.npu._DeviceGuard({device_idx})"
+
+    _NPU_DEVICE_OP_OVERRIDES_CLASS = NPUDeviceOpOverrides
+    return NPUDeviceOpOverrides
+
+
+def _inductor_register_device_op_overrides():
+    """Register NPU device-op overrides + apply ancillary inductor patches.
+
+    Heavy imports (torch._inductor.codegen.common, torch._decomp.decompositions) are deferred:
+      - if torch._inductor is already loaded, do the work now;
+      - otherwise install a meta-path post-import hook so the work fires the first time
+        torch._inductor is loaded.
+    """
+    if "torch._inductor" in sys.modules and "torch._inductor.codegen.common" in sys.modules:
+        _do_inductor_registration()
+        return
+
+    import importlib.abc
+    import importlib.machinery
+
+    class _DeferredInductorRegFinder(importlib.abc.MetaPathFinder):
+        installed = True
+
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname != "torch._inductor.codegen.common":
+                return None
+            meta_path = [f for f in sys.meta_path if f is not self]
+            spec = None
+            for finder in meta_path:
+                try:
+                    spec = finder.find_spec(fullname, path, target)
+                except (AttributeError, ImportError):
+                    continue
+                if spec is not None:
+                    break
+            if spec is None or spec.loader is None:
+                return spec
+            orig_loader = spec.loader
+
+            class _WrapLoader(importlib.abc.Loader):
+                def create_module(self, spec):
+                    if hasattr(orig_loader, "create_module"):
+                        return orig_loader.create_module(spec)
+                    return None
+
+                def exec_module(self, module):
+                    orig_loader.exec_module(module)
+                    try:
+                        sys.meta_path.remove(_finder)
+                    except ValueError:
+                        pass
+                    _DeferredInductorRegFinder.installed = False
+                    _do_inductor_registration()
+
+            spec.loader = _WrapLoader()
+            return spec
+
+    _finder = _DeferredInductorRegFinder()
+    sys.meta_path.insert(0, _finder)
+
+
+def _do_inductor_registration():
+    from torch._inductor.codegen.common import register_device_op_overrides
+    cls = _get_npu_device_op_overrides_class()
+    register_device_op_overrides('npu', cls())
+    _apply_rng_patches()
+
+
+def __getattr__(name):
+    """Allow `from torch_npu.utils._inductor import NPUDeviceOpOverrides` for legacy callers
+    by building the class on first attribute access.
+    """
+    if name == "NPUDeviceOpOverrides":
+        return _get_npu_device_op_overrides_class()
+    raise AttributeError(name)
+
+
+def _apply_rng_patches():
+    patch_register_run_and_save_rng_state_op()
+    patch_register_run_with_rng_state_op()
+    patch_philox_rand_offset()
+    patch_register_philox_rand()
+    patch_rng_prims_device()
+
+
+def patch_philox_rand_offset():
+    def get_philox_rand_offset_patch(shape):
+        numel_scalar = 1
+        for dim_size in shape:
+            numel_scalar *= dim_size
+        numel = torch.scalar_tensor(numel_scalar, dtype=torch.int64)
+
+        return numel
+    torch._prims.rng_prims.philox_rand_offset = get_philox_rand_offset_patch
+
+
+def patch_register_philox_rand():
+    rng_prims = torch._prims.rng_prims
+    philox_rand_offset_meta = rng_prims.philox_rand_offset_meta
+    philox_rand_offset = rng_prims.philox_rand_offset
+    make_contiguous_strides_for = rng_prims.make_contiguous_strides_for
+    _prims = torch._prims
+    _device = rng_prims._device
+    _dtype = rng_prims._dtype
+    CUDARngStateHelper = rng_prims.CUDARngStateHelper
+
+
+    def get_register_philox_rand_patch():
+        name = "philox_rand"
+        schema = "(SymInt[] size, Tensor seed, Tensor offset, int[]? stride, Device? device=None, ScalarType? dtype=None) -> (Tensor, Tensor)"  # noqa: B950
+
+
+        def _philox_rand_meta(
+            shape: torch.Size,
+            seed: torch.Tensor,
+            offset: torch.Tensor,
+            stride: Optional[tuple[int, ...]],
+            device: _device,
+            dtype: _dtype,
+        ):
+            stride = make_contiguous_strides_for(shape)
+            random_values = _prims.TensorMeta(
+                shape=shape, strides=stride, dtype=dtype, device=device
+            )
+            offset = philox_rand_offset_meta(shape)
+            return (random_values, offset)
+
+
+        def _philox_rand(
+            shape: torch.Size,
+            seed: torch.Tensor,
+            offset: torch.Tensor,
+            stride: Optional[tuple[int, ...]],
+            device: _device,
+            dtype: _dtype,
+        ):
+            if device.type == "cpu":
+                devices = []
+            else:
+                devices = [device]
+
+            with torch.random.fork_rng(devices, device_type="npu"):
+                CUDARngStateHelper.set_torch_state_tensor(seed, offset)
+                random_values = torch.rand(shape, device=device, dtype=dtype)
+
+            return random_values, philox_rand_offset(shape)
+
+
+        register_rng_prim(
+            name=name,
+            schema=schema,
+            impl_aten=_philox_rand,
+            impl_meta=_philox_rand_meta,
+            doc="Philox based stateless rand operator",
+            tags=(torch.Tag.nondeterministic_seeded,),
+        )
+
+    torch._prims.rng_prims.register_philox_rand = get_register_philox_rand_patch
+    torch._prims.rng_prims.register_philox_rand()
+
+
+def patch_register_run_and_save_rng_state_op():
+    from torch._prims import rng_prims
+    from torch._C import DispatchKey
+
+    run_and_save_rng_state = getattr(
+        rng_prims, "run_and_save_rng_state", None
+    )
+
+
+    @run_and_save_rng_state.py_impl(DispatchKey.PrivateUse1)
+    def impl_npu(op, *args, **kwargs):
+        import torch_npu
+        return torch_npu.npu.get_rng_state(), op(*args, **kwargs)
+
+
+    backend_select_impl = run_and_save_rng_state.py_kernels.get(
+        DispatchKey.BackendSelect, None
+    )
+
+
+    def backend_select_with_npu(op, *args, **kwargs):
+        from torch._prims.rng_prims import get_device
+
+        device = get_device(args, kwargs)
+
+        if device == "npu":
+            return impl_npu(op, *args, **kwargs)
+
+        return backend_select_impl(op, *args, **kwargs)
+
+    run_and_save_rng_state.py_kernels[
+        DispatchKey.BackendSelect
+    ] = backend_select_with_npu
+
+
+def patch_register_run_with_rng_state_op():
+    from torch._prims import rng_prims
+    from torch._C import DispatchKey
+
+    run_with_rng_state = getattr(
+        rng_prims, "run_with_rng_state", None
+    )
+
+    if getattr(run_with_rng_state, "_npu_patched", False):
+        return
+
+
+    @run_with_rng_state.py_impl(DispatchKey.PrivateUse1)
+    def impl_npu(rng_state, op, *args, **kwargs):
+        import torch_npu
+        current_state = torch_npu.npu.get_rng_state()
+        torch_npu.npu.set_rng_state(rng_state)
+        try:
+            out = op(*args, **kwargs)
+        finally:
+            torch_npu.npu.set_rng_state(current_state)
+        return out
+
+
+    backend_select_impl = run_with_rng_state.py_kernels.get(
+        DispatchKey.BackendSelect, None
+    )
+
+
+    def backend_select_with_npu(rng_state, op, *args, **kwargs):
+        from torch._prims.rng_prims import get_device
+
+        device = get_device(args, kwargs)
+
+        if device == "npu":
+            return impl_npu(rng_state, op, *args, **kwargs)
+
+        return backend_select_impl(rng_state, op, *args, **kwargs)
+
+    run_with_rng_state.py_kernels[
+        DispatchKey.BackendSelect
+    ] = backend_select_with_npu
+
+
+def patch_rng_prims_device():
+    from torch._prims import rng_prims
+    src_get_device = rng_prims.get_device
+
+    def new_patch_device(args, kwargs):
+        device = src_get_device(args, kwargs)
+        if device is None:
+            devices = {arg.device.type for arg in args if isinstance(arg, torch.Tensor)}
+            if any(dev == "npu" for dev in devices):
+                return "npu"
+        return device
+    rng_prims.get_device = new_patch_device

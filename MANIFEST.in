@@ -1,0 +1,4 @@
+include README.md
+include docs/USER_GUIDE.md
+include src/torch_npu_fast_import/USER_GUIDE.md
+recursive-include src/torch_npu_fast_import/payloads p_*
